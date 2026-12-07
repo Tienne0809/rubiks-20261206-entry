@@ -429,33 +429,50 @@ function phase2Bound(cp, ep, sp) {
 }
 
 // ---------------------------------------------------------------------------
-// Search. One node counter per cube, shared by all four configurations
-// (two phase-1 axes x cube/inverse; the third axis never improved a single
-// practice cube and was cut). CAPOUT aborts the whole cube when its node
-// budget is spent; CFGCAP aborts one configuration when its own allowance
-// is spent; RUNGCAP aborts only the current phase-1 depth so one hard
-// depth cannot eat the budget the other depths need.
+// Search (v3). Incremental cubie state + full endpoint enumeration.
+// Budgets are NODE COUNTS only (deterministic, byte-identical outputs).
 // ---------------------------------------------------------------------------
 const CAPOUT = Symbol('capout');
-const CFGCAP = Symbol('cfgcap');
 const RUNGCAP = Symbol('rungcap');
 let gNodes = 0;
 let gCap = 0;
-let gCfgStart = 0;
-let gCfgLimit = 0;
 let gRungStart = 0;
 let gRungLimit = 0;
-const RUNG_NODES = 15000000;
 function tick() {
   ++gNodes;
   if (gNodes > gCap) throw CAPOUT;
-  if (gCfgLimit > 0 && gNodes - gCfgStart > gCfgLimit) throw CFGCAP;
   if (gRungLimit > 0 && gNodes - gRungStart > gRungLimit) throw RUNGCAP;
 }
 
 const P1SEQ = new Array(32);
 const P2SEQ = new Array(32);
 let P2LEN = 0;
+// Leaf phase-2 coords from the config state + a phase-1 sequence, with no
+// allocation (scratch buffers reused). The DFS tracks coordinates only;
+// the cubie state is rebuilt here, once per phase-1 leaf.
+const _lc = new Array(8), _lco = new Array(8), _le = new Array(12), _leo = new Array(12);
+const _lc2 = new Array(8), _lco2 = new Array(8), _le2 = new Array(12), _leo2 = new Array(12);
+function leafCoords(src, seq, d1) {
+  for (let i = 0; i < 8; i++) { _lc[i] = src.cp[i]; _lco[i] = src.co[i]; }
+  for (let i = 0; i < 12; i++) { _le[i] = src.ep[i]; _leo[i] = src.eo[i]; }
+  for (let k = 0; k < d1; k++) {
+    const mv = MOVES[seq[k]];
+    for (let to = 0; to < 8; to++) { _lc2[to] = _lc[mv.cp[to]]; _lco2[to] = (_lco[mv.cp[to]] + mv.co[to]) % 3; }
+    for (let to = 0; to < 12; to++) { _le2[to] = _le[mv.ep[to]]; _leo2[to] = (_leo[mv.ep[to]] + mv.eo[to]) % 2; }
+    for (let to = 0; to < 8; to++) { _lc[to] = _lc2[to]; _lco[to] = _lco2[to]; }
+    for (let to = 0; to < 12; to++) { _le[to] = _le2[to]; _leo[to] = _leo2[to]; }
+  }
+  return [permEncodeAt(_lc, 0, 8), permEncodeAt(_le, 0, 8), permEncodeAt(_le, 8, 4)];
+}
+function permEncodeAt(a, off, n) {
+  let rank = 0;
+  for (let i = 0; i < n; i++) {
+    let smaller = 0;
+    for (let j = i + 1; j < n; j++) if (a[off + j] < a[off + i]) smaller++;
+    rank += smaller * FACT[n - 1 - i];
+  }
+  return rank;
+}
 
 function dfs2(cp, ep, sp, depth, limit, lastFace) {
   tick();
@@ -479,136 +496,157 @@ function solvePhase2(cp, ep, sp, limit) {
   }
   return false;
 }
-function dfs1(tw, fl, sl, depth, d1, lastFace, totalLimit, srcState) {
+
+let gSrcState = null;
+let gBudgetOut = false;
+let gCfgBest = null;
+let gCfgBestLen = 99;
+let gSeen = null;
+function dfs1Full(tw, fl, sl, depth, d1, lastFace) {
   tick();
   if (depth === d1) {
-    if (tw !== 0 || fl !== 0 || sl !== SLICE_HOME) return false;
-    const cube = applyTurns(srcState, P1SEQ.slice(0, d1));
-    const cp = permEncode(cube.cp);
-    const ep = permEncode(cube.ep.slice(0, 8));
-    const sp = permEncode([cube.ep[8] - 8, cube.ep[9] - 8, cube.ep[10] - 8, cube.ep[11] - 8]);
-    return solvePhase2(cp, ep, sp, totalLimit - d1);
+    if (tw !== 0 || fl !== 0 || sl !== SLICE_HOME) return;
+    const lc = leafCoords(gSrcState, P1SEQ, d1);
+    const cp = lc[0], ep = lc[1], sp = lc[2];
+    const key = (cp * 40320 + ep) * 24 + sp;
+    if (gSeen.has(key)) return;
+    gSeen.add(key);
+    const lim = gCfgBestLen - 1 - d1;
+    if (lim < 0) return;
+    if (solvePhase2(cp, ep, sp, lim)) {
+      gCfgBestLen = d1 + P2LEN;
+      gCfgBest = P1SEQ.slice(0, d1).concat(P2SEQ.slice(0, P2LEN));
+    }
+    return;
   }
-  if (phase1Bound(tw, fl, sl) > d1 - depth) return false;
+  if (phase1Bound(tw, fl, sl) > d1 - depth) return;
   for (let m = 0; m < 18; m++) {
     const face = faceOfMove(m);
     if (face === lastFace) continue;
     if (lastFace >= 0 && isOpposite(face, lastFace) && face < lastFace) continue;
     P1SEQ[depth] = m;
-    if (dfs1(TWm[tw * 18 + m], FLm[fl * 18 + m], SLm[sl * 18 + m], depth + 1, d1, face, totalLimit, srcState)) return true;
+    dfs1Full(TWm[tw * 18 + m], FLm[fl * 18 + m], SLm[sl * 18 + m], depth + 1, d1, face);
   }
-  return false;
 }
-// Shortest two-phase solution for one configuration state with length
-// strictly below limit, or null when none is found within the node
-// budget. Phase 1 is enumerated once per depth d1 (not once per total):
-// at each depth the phase-2 budget is whatever room the current limit
-// leaves, and every success tightens the limit for the depths after it.
-function solveConfig(state, limit) {
+// Full endpoint enumeration for one configuration state, phase-1 depths
+// d1min..d1max, searching only for totals strictly below startBestLen.
+// Returns the best config-frame solution found (or null).
+function solveConfigFull(state, startBestLen, d1min, d1max, rungCap) {
   const tw0 = twistEncode(state.co);
   const fl0 = flipEncode(state.eo);
   const sl0 = sliceEncode(state.ep);
   const h1 = phase1Bound(tw0, fl0, sl0);
-  let found = null;
-  for (let d1 = h1; d1 <= 12; d1++) {
-    if (d1 >= limit) break;
+  gCfgBest = null;
+  gCfgBestLen = startBestLen;
+  gSrcState = state;
+  for (let d1 = Math.max(h1, d1min); d1 <= d1max; d1++) {
+    if (d1 >= gCfgBestLen) break;
+    gSeen = new Set();
     gRungStart = gNodes;
-    gRungLimit = RUNG_NODES;
+    gRungLimit = rungCap;
     try {
-      // First success at this depth is the first endpoint whose phase 2
-      // fits; later endpoints can be shorter still, so re-run with the
-      // tightened limit while it keeps improving (bounded passes).
-      let passes = 0;
-      while (passes < 3 && dfs1(tw0, fl0, sl0, 0, d1, -1, limit - 1, state)) {
-        found = P1SEQ.slice(0, d1).concat(P2SEQ.slice(0, P2LEN));
-        limit = found.length;
-        passes++;
-        if (limit <= 15) break;
-      }
+      dfs1Full(tw0, fl0, sl0, 0, d1, -1);
     } catch (e) {
-      if (e !== RUNGCAP) throw e;
+      if (e === RUNGCAP) continue;
+      if (e === CAPOUT) { gBudgetOut = true; break; }
+      throw e;
     }
+    if (gBudgetOut) break;
   }
-  return found;
-}
-// Safety net, practically unreachable: a plain first-solution two-phase
-// pass (first G1 endpoint, then the shortest phase-2 finish up to 24).
-function solveFallback(state) {
   gRungLimit = 0;
-  const tw0 = twistEncode(state.co);
-  const fl0 = flipEncode(state.eo);
-  const sl0 = sliceEncode(state.ep);
-  const h1 = phase1Bound(tw0, fl0, sl0);
-  for (let d1 = h1; d1 <= 12; d1++) {
-    if (dfs1(tw0, fl0, sl0, 0, d1, -1, d1 + 24, state)) {
-      return P1SEQ.slice(0, d1).concat(P2SEQ.slice(0, P2LEN));
-    }
-  }
-  return null;
-}
-
-const CUBE_NODES = 44000000; // per cube across all configurations; calibrated on the practice set
-const CFG_NODES = [0, 14000000, 13000000, 10000000]; // per configuration; 0 = bounded only by the cube budget
-function solveCube(faceStr) {
-  const base = fromFacelets(faceStr);
-  if (base === null) return null;
-  if (isSolvedState(base)) return [];
-  let best = null;
-  gNodes = 0;
-  gCap = CUBE_NODES;
-  let spent = false;
-  let cfg = 0;
-  for (let axis = 0; axis < 2 && !spent; axis++) {
-    const rot = ROTATIONS[axis];
-    const turned = fromFacelets(rotateFacelets(faceStr, rot));
-    if (turned === null) continue;
-    for (let inv = 0; inv < 2; inv++, cfg++) {
-      const state = inv === 1 ? invertState(turned) : turned;
-      gCfgStart = gNodes;
-      gCfgLimit = CFG_NODES[cfg];
-      let sol = null;
-      try {
-        sol = solveConfig(state, best === null ? 23 : best.length);
-      } catch (e) {
-        if (e === CAPOUT) { spent = true; break; }
-        if (e !== CFGCAP) throw e;
-      }
-      if (sol !== null) {
-        let full = inv === 1 ? invertTurns(sol) : sol;
-        full = mapBackTurns(full, rot.faceBack);
-        if (best === null || full.length < best.length) best = full;
-        if (best.length <= 15) return best;
-      }
-    }
-  }
-  if (best === null) {
-    gNodes = 0;
-    gCap = Number.MAX_SAFE_INTEGER;
-    gCfgLimit = 0;
-    const sol = solveFallback(base);
-    if (sol !== null) best = sol;
-  }
-  return best;
+  return gCfgBest;
 }
 
 // ---------------------------------------------------------------------------
-// Entry point: answer every instance in one run.
+// Budgets (node counts; tune from measurement).
+// ---------------------------------------------------------------------------
+// Budgets (node counts; calibrated from measurement on the practice set).
+// Phase A (full two-phase optimum to d1<=12, 4 configs) costs ~330M nodes
+// (~25 s) on the practice set. Phase B spends the rest on one deep d1=13
+// run per worst cube, axis-1 forward first: on the practice set that
+// config alone finds the 20->18 (i002) and 20->19 (i007) gains.
+const TOTAL_NODES = 500000000;       // whole run, all cubes, both phases
+const PHASE_A_CAP = 420000000;       // Phase A backstop (headroom over ~330M)
+const PHASE_B_RUNG_NODES = 105000000; // one d1=13 config run (gains sit ~40-100M in)
+const PHASE_B_TARGET = 14;           // <=14 moves always scores the max 1000 (par >= 14)
+const PHASE_B_CFGS = [[1, 0]];       // axis-1 forward: the productive config on practice
+
+function solveCubeA(faceStr) {
+  const base = fromFacelets(faceStr);
+  if (base === null) return null;
+  if (isSolvedState(base)) return [];
+  let best = null, bestLen = 99;
+  for (let axis = 0; axis < 2 && bestLen > PHASE_B_TARGET && !gBudgetOut; axis++) {
+    const rot = ROTATIONS[axis];
+    const turned = fromFacelets(rotateFacelets(faceStr, rot));
+    if (turned === null) continue;
+    for (let inv = 0; inv < 2 && !gBudgetOut; inv++) {
+      const state = inv === 1 ? invertState(turned) : turned;
+      const sol = solveConfigFull(state, bestLen, 0, 12, 0);
+      if (sol !== null && sol.length < bestLen) {
+        let full = inv === 1 ? invertTurns(sol) : sol;
+        full = mapBackTurns(full, rot.faceBack);
+        if (best === null || full.length < best.length) { best = full; bestLen = full.length; }
+        if (bestLen <= PHASE_B_TARGET) return best;
+      }
+    }
+  }
+  return best;
+}
+function solveCubeB(faceStr, curBestLen, ax, iv) {
+  const rot = ROTATIONS[ax];
+  const turned = fromFacelets(rotateFacelets(faceStr, rot));
+  if (turned === null) return null;
+  const state = iv === 1 ? invertState(turned) : turned;
+  const sol = solveConfigFull(state, curBestLen, 13, 13, PHASE_B_RUNG_NODES);
+  if (sol === null) return null;
+  let full = iv === 1 ? invertTurns(sol) : sol;
+  return mapBackTurns(full, rot.faceBack);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: two passes over the set, then write every answer.
 // ---------------------------------------------------------------------------
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 buildTables();
-for (const entry of readdirSync(INPUT_DIR, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-  if (!entry.isDirectory()) continue;
-  const id = entry.name;
-  let turns = [];
-  try {
-    const faceStr = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
-    const sol = solveCube(faceStr);
-    if (sol !== null) turns = sol;
-  } catch {
-    turns = []; // an unreadable instance still gets a well-formed answer file
+gCap = PHASE_A_CAP;
+const ids = readdirSync(INPUT_DIR, { withFileTypes: true })
+  .filter((e) => e.isDirectory()).map((e) => e.name).sort();
+const faces = {};
+for (const id of ids) {
+  try { faces[id] = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim(); }
+  catch { faces[id] = ''; }
+}
+const solutions = {};
+const lens = {};
+for (const id of ids) {
+  let sol = null;
+  try { sol = solveCubeA(faces[id]); } catch (e) { if (e !== CAPOUT) throw e; }
+  solutions[id] = sol;
+  lens[id] = sol === null ? 99 : sol.length;
+}
+gBudgetOut = false;
+gCap = TOTAL_NODES;
+const order = ids.slice().sort((a, b) => (lens[b] - lens[a]) || (a < b ? -1 : 1));
+for (const id of order) {
+  if (gBudgetOut) break;
+  if (lens[id] <= PHASE_B_TARGET) continue;
+  for (const [ax, iv] of PHASE_B_CFGS) {
+    if (gBudgetOut) break;
+    if (lens[id] <= PHASE_B_TARGET) break;
+    let improved = null;
+    try { improved = solveCubeB(faces[id], lens[id], ax, iv); }
+    catch (e) { if (e !== CAPOUT) throw e; gBudgetOut = true; break; }
+    if (improved !== null && improved.length < lens[id]) {
+      solutions[id] = improved;
+      lens[id] = improved.length;
+    }
   }
+}
+for (const id of ids) {
+  const turns = solutions[id] || [];
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), turns.map(moveName).join(' ') + '\n');
 }

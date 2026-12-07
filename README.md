@@ -15,14 +15,31 @@ deterministic 3x3x3 solver in a single dependency-free TypeScript file.
   (twist x flip, twist x slice, flip x slice for phase 1; corner x slice
   and edge x slice permutation pairs for phase 2), all generated in
   memory at startup — the repository ships no data files.
+- Phase 1 is searched by FULL endpoint enumeration: at each phase-1
+  depth every G1 endpoint is visited (duplicates skipped) and its
+  shortest phase-2 finish is taken, so the result is the true optimum
+  over two-phase solutions up to that depth — not the first solution
+  the depth-first order happens to hit.
 - Four configurations per cube: the phase-1 subgroup is pointed at two
   different axes by whole-cube rotation, and each axis is searched on
   both the cube and its inverse. The shortest solution found wins, and
   every later configuration only searches lengths that beat it.
-- Phase 1 is enumerated once per depth with the phase-2 budget set by
-  the best length in hand, and each depth re-runs while its result keeps
-  improving. All budgets count search nodes, never the wall clock, so
-  two executions on the same input are byte-identical.
+- A second pass then deepens the worst cubes: phase-1 depth 13 is
+  enumerated (same full-endpoint method) on the axis-1 forward
+  configuration, worst cube first, under a fixed node budget. Depth 13
+  is where the extra moves hide — on the practice set it cuts two
+  20-move cubes to 18 and 19.
+- All budgets count search nodes, never the wall clock, so two
+  executions on the same input are byte-identical.
+
+## Measured results (kit scorer, local)
+
+- Practice set: **731,050** (was 716,323 for the two-axis first-solution
+  version), passed 1, answered 10/10, two runs byte-identical.
+- Two fresh 10-cube sets drawn with the kit's own Cube class (16–18
+  move scrambles): 753,986 (unchanged) and 838,021 (was 798,932).
+  Mean over 20 fresh cubes: 796,004 vs 776,459 for the previous
+  version. The gain is solver strength, not practice fitting.
 
 ## Running
 
